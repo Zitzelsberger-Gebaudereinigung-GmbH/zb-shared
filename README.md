@@ -32,6 +32,11 @@ model  = ki_client.claude_model()          # passendes Modell je Backend (@versi
 - `GOOGLE_APPLICATION_CREDENTIALS_JSON` = kompletter Service-Account-JSON (Render-Secret) — **Pro-Dienst-Secret** statt geteilter Datei (P2.3)
 - optional: `VERTEX_EMBED_LOCATION` (europe-west3), `VERTEX_CLAUDE_LOCATION` (europe-west1), `ANTHROPIC_MODEL_VERTEX`
 
+**Modellweiche (ab v0.3.0, `zb_shared.ki_modelle`):** Vertex-Clients kommen im Mantel (`_zb_weiche = True`);
+`messages.create` mit Sonnet 4.5 läuft über die Ersatzliste Sonnet 5.5 → Sonnet 5 → Sonnet 4.6 (Region `eu`),
+zuletzt das alte Modell. Schalter: `KI_WEICHE_AUS`, `KI_SONNET_NEU`, `KI_SONNET_REGION`, `KI_HAIKU_NEU`, `KI_HAIKU_REGION`.
+`messages.stream` / `beta` laufen ohne Weiche. Details: `CHANGELOG.md`.
+
 ### geplant (P2.2 Audit-Libs)
 `stt` (Spracherkennung-Switcher), `exif` (Foto-Plausibilität), `vision` (Foto-KI), `mailer` (Resend + Logo), `pdf` — extrahiert aus Reklamation/QualiCheck/Objektaudit/Objektbesuch.
 

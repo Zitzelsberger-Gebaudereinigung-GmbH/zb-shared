@@ -1,0 +1,31 @@
+# Changelog zb-shared
+
+## v0.3.0 — 2026-11-22 — Modellweiche mit Ersatzliste (Sonnet 4.5 Abschaltung 30.11.2026)
+
+Google schaltet `claude-sonnet-4-5@20250929` auf Vertex AI am **30.11.2026** ab. Die Weiche der
+MA-App (Builds 967–969, `ki_modelle.py` + `ki_buch._Messages`) liegt jetzt zentral in zb_shared.
+
+- **Neu `zb_shared.ki_modelle`** (Port, gleiche Logik und ENV-Namen wie in der MA-App):
+  `KI_WEICHE_AUS`, `KI_SONNET_NEU` (Default `claude-sonnet-5-5,claude-sonnet-5,claude-sonnet-4-6`,
+  je Eintrag optional `modell|region`), `KI_SONNET_REGION` (Default `eu`), `KI_HAIKU_NEU`
+  (Default leer = aus), `KI_HAIKU_REGION`.
+  EU-Linie fail-closed: nur `eu`, `europe-west1/3/4`; `global`/`us`/Tippfehler → Ziel wird
+  übersprungen, im Zweifel läuft das alte Modell.
+  Parameter je Ziel: Sonnet 5.5 ohne `temperature/top_p/top_k`, Denken `between_tools`
+  (`disabled` wäre 400), erzwungenes `tool_choice` → `auto` + Satz im `system`; Sonnet 5 ohne
+  Sampling, Denken `disabled`, erzwungenes Werkzeug erlaubt; Sonnet 4.6 unverändert.
+  Rückfall bei 400/403/404/429, `stop_reason == "refusal"` und fehlendem erzwungenem Werkzeug;
+  5xx/Timeout: kein Wechsel. Sperre: 404/403 30 min, 429 5 min (je Prozess).
+- **`ki_client.get_anthropic_async()/_sync()`** liefern im Vertex-Fall einen dünnen Mantel
+  (`mit_weiche()`): nur `messages.create` fährt die Kette; `messages.stream`, `count_tokens`,
+  `beta`, … werden **ohne Weiche** durchgereicht. `with_options()`/`copy()` liefern wieder einen
+  Mantel. Ersatz-Client für Region `eu` = gleiche Klasse, Projekt, Zeitlimits, Credentials,
+  Endpunkt ausdrücklich `https://aiplatform.eu.rep.googleapis.com/v1`.
+  Direktweg (`ANTHROPIC_BACKEND=direct`) unverändert, ohne Mantel.
+- **Erkennungsmerkmal `_zb_weiche = True`**, roher SDK-Client in `_zb_roh`. **Achtung MA-App:**
+  `ki_buch` weicht selbst. Vor dem Wechsel der MA-App auf v0.3.0 muss `ki_buch.erfasse_client`
+  den Mantel erkennen und `_zb_roh` umhüllen – sonst sieht ki_buch keinen Vertex-Client
+  (Weiche dort aus) und bucht Tokens des neuen Modells auf das alte Modell.
+- **`ki_client.weiche_stand()`** für `/health`: Version + aktuelle Weichen-Einstellung + Sperren.
+- Kein Kostenbuch/Not-Aus in zb_shared (bleibt MA-App); hier nur Logging
+  (`zb_shared.ki_client`: Warnung bei jedem Rückfall, Info bei Umleitung).
