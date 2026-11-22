@@ -51,6 +51,8 @@ import asyncio
 import json
 import logging
 import os
+import re
+import time
 
 import httpx
 
@@ -120,11 +122,115 @@ class KiAntwortAbgeschnitten(RuntimeError):
     """Das Modell hat seine Ausgabegrenze erreicht — die Antwort ist unvollstaendig."""
 
 
-def _endpoint(location: str, project_id: str) -> str:
-    host = ("aiplatform.googleapis.com" if location == "global"
-            else f"{location}-aiplatform.googleapis.com")
+# ── Gemini-Weiche (v0.3.1, wie MA-App Build 972) ────────────────────────────
+# `gemini-2.5-flash` ist auf Vertex seit 20.10.2026 abgekuendigt. Nachfolger
+# `gemini-3.8-flash` gibt es in der EU NUR am Multi-Regions-Endpunkt `eu`
+# (aiplatform.eu.rep.googleapis.com). Reihenfolge: neues Modell in `eu`, dann das
+# alte Modell (VERTEX_GEMINI_MODEL) in GEMINI_LOCATIONS. ENV bei jedem Aufruf:
+#   KI_GEMINI_NEU (Default gemini-3.8-flash, LEER = Weiche aus, je Eintrag `modell|region`),
+#   KI_GEMINI_REGION (Default eu), KI_GEMINI_DENKSTUFE (LOW), KI_GEMINI_DENK_RESERVE (4096).
+# EU-Linie: Ziel-Region nur `eu` oder EU_REGIONEN, sonst wird das Ziel verworfen.
+# Sperre je Prozess: 403/404 → 30 min, 429 → 5 min (kein vergeblicher Versuch je Aufruf).
+GEMINI_NEU_DEFAULT = "gemini-3.8-flash"
+_MODELL_ID = re.compile(r"^gemini-[0-9][0-9a-z.\-]*$")
+_DENKSTUFEN = ("LOW", "MEDIUM", "HIGH")
+_NICHT_FUER_3 = ("temperature", "topP", "topK", "frequencyPenalty", "presencePenalty",
+                 "candidateCount")
+GEMINI_MAX_AUSGABE = 65536
+_SPERRE_SEK = {403: 1800, 404: 1800, 429: 300}
+_sperre: dict = {}
+
+
+def gemini_ziele() -> list[tuple[str, str]]:
+    """Neue Ziele laut ENV, EU-geprueft: [(modell, region), …]. Leer = Weiche aus."""
+    roh = os.getenv("KI_GEMINI_NEU")
+    roh = GEMINI_NEU_DEFAULT if roh is None else roh
+    std = (os.getenv("KI_GEMINI_REGION") or "eu").strip().lower()
+    ziele: list[tuple[str, str]] = []
+    for eintrag in roh.split(","):
+        modell, _, region = eintrag.strip().partition("|")
+        modell, region = modell.strip().lower(), (region.strip().lower() or std)
+        if not modell:
+            continue
+        if not _MODELL_ID.match(modell) or modell == GEMINI_MODEL:
+            logging.getLogger(__name__).warning(
+                "Gemini-Weiche: Ziel %r ungueltig — uebersprungen", modell)
+            continue
+        if region != "eu" and region not in EU_REGIONEN:
+            logging.getLogger(__name__).warning(
+                "Gemini-Weiche: Region %r fuer %s nicht EU-zulaessig — uebersprungen",
+                region, modell)
+            continue
+        if (modell, region) not in ziele:
+            ziele.append((modell, region))
+    return ziele
+
+
+def _gesperrt(modell: str, region: str) -> bool:
+    bis = _sperre.get((modell, region))
+    return bool(bis and bis > time.monotonic())
+
+
+def _versuche() -> list[tuple[str, str, bool]]:
+    """(modell, region, ist_neu): freie neue Ziele, altes Modell in der EU, gesperrte zuletzt."""
+    neu = gemini_ziele()
+    frei = [z for z in neu if not _gesperrt(*z)]
+    gesperrt = [z for z in neu if z not in frei]
+    return ([(m, r, True) for m, r in frei]
+            + [(GEMINI_MODEL, l, False) for l in GEMINI_LOCATIONS]
+            + [(m, r, True) for m, r in gesperrt])
+
+
+def ist_ab_3(modell) -> bool:
+    m = re.match(r"gemini-(\d+)", (modell or "").lower())
+    return bool(m and int(m.group(1)) >= 3)
+
+
+def _int_env(name: str, std: int) -> int:
+    try:
+        return max(0, int(os.getenv(name, "") or std))
+    except ValueError:
+        return std
+
+
+def config_fuer(modell: str, cfg: dict) -> dict:
+    """generationConfig fuer 3.x: Sampling raus (ignoriert/400), thinkingBudget → thinkingLevel
+    (3.x kann Denken nicht abschalten), maxOutputTokens + Denkreserve. 2.x unveraendert."""
+    if not ist_ab_3(modell):
+        return cfg
+    c = {k: v for k, v in (cfg or {}).items() if k not in _NICHT_FUER_3}
+    tc = dict(c.get("thinkingConfig") or {})
+    if "thinkingBudget" in tc:
+        budget = tc.pop("thinkingBudget")
+        if "thinkingLevel" not in tc:
+            stufe = (os.getenv("KI_GEMINI_DENKSTUFE") or "LOW").strip().upper()
+            stufe = stufe if stufe in _DENKSTUFEN else "LOW"
+            if isinstance(budget, int) and budget > 0:
+                stufe = "LOW" if budget <= 2048 else ("MEDIUM" if budget <= 8192 else "HIGH")
+            elif isinstance(budget, int) and budget < 0:
+                stufe = None
+            if stufe:
+                tc["thinkingLevel"] = stufe
+    if tc:
+        c["thinkingConfig"] = tc
+    else:
+        c.pop("thinkingConfig", None)
+    mot = c.get("maxOutputTokens")
+    if isinstance(mot, int) and mot > 0:
+        c["maxOutputTokens"] = min(GEMINI_MAX_AUSGABE,
+                                   mot + _int_env("KI_GEMINI_DENK_RESERVE", 4096))
+    return c
+
+
+def _endpoint(location: str, project_id: str, modell=None) -> str:
+    if location == "eu":
+        host = "aiplatform.eu.rep.googleapis.com"          # Multi-Region EU
+    elif location in EU_REGIONEN:
+        host = f"{location}-aiplatform.googleapis.com"
+    else:
+        raise SpracheingabeNichtVerfuegbar(f"Region {location!r} ist nicht EU-zulaessig")
     return (f"https://{host}/v1/projects/{project_id}/locations/{location}/"
-            f"publishers/google/models/{GEMINI_MODEL}:generateContent")
+            f"publishers/google/models/{modell or GEMINI_MODEL}:generateContent")
 
 
 def _pruefe_abbruch(cand: dict, location: str) -> None:
@@ -145,20 +251,25 @@ async def _generate(parts: list[dict], generation_config: dict | None = None,
     if not project_id:
         raise RuntimeError("Service-Account-JSON enthaelt keine project_id")
 
-    body = {"contents": [{"role": "user", "parts": parts}],
-            "generationConfig": generation_config or
-            {"temperature": 0.0, "maxOutputTokens": 4096}}
+    basis_cfg = generation_config or {"temperature": 0.0, "maxOutputTokens": 4096}
     headers = {"Authorization": f"Bearer {creds.token}",
                "Content-Type": "application/json"}
 
     gruende: list[str] = []
     log = logging.getLogger(__name__)
     async with httpx.AsyncClient(timeout=timeout) as client:
-        for location in GEMINI_LOCATIONS:
+        for modell, region, ist_neu in _versuche():
+            location = f"{modell}@{region}" if ist_neu else region
+            body = {"contents": [{"role": "user", "parts": parts}],
+                    "generationConfig": config_fuer(modell, basis_cfg)}
             for versuch in range(1, _WIEDERHOLUNGEN + 1):
                 try:
-                    res = await client.post(_endpoint(location, project_id),
+                    res = await client.post(_endpoint(region, project_id, modell),
                                             headers=headers, json=body)
+                    if (ist_neu and res.status_code in _SPERRE_SEK
+                            and (res.status_code != 429 or versuch >= _WIEDERHOLUNGEN)):
+                        _sperre[(modell, region)] = (time.monotonic()
+                                                     + _SPERRE_SEK[res.status_code])
                     if res.status_code != 200:
                         gruende.append(f"{location} (Versuch {versuch}): "
                                        f"HTTP {res.status_code}: {res.text[:200]}")
@@ -187,8 +298,18 @@ async def _generate(parts: list[dict], generation_config: dict | None = None,
                     if pruefe_abbruch:
                         _pruefe_abbruch(cands[0], location)
                     parts_out = (cands[0].get("content") or {}).get("parts") or []
-                    return "".join(p.get("text", "") for p in parts_out).strip()
-                except KiAntwortAbgeschnitten:
+                    text = "".join(p.get("text", "") for p in parts_out
+                                   if not p.get("thought")).strip()
+                    fr = cands[0].get("finishReason")
+                    if ist_neu and not text and fr not in (None, "STOP"):
+                        # nur gedacht, nichts geantwortet (z. B. MAX_TOKENS ohne Pruefung)
+                        gruende.append(f"{location}: leere Antwort (finishReason={fr})")
+                        break
+                    return text
+                except KiAntwortAbgeschnitten as e:
+                    if ist_neu:      # Denken hat die Grenze aufgezehrt → altes Modell (ohne Denken)
+                        gruende.append(str(e))
+                        break
                     raise            # Die naechste Region wuerde genauso abbrechen.
                 except httpx.HTTPError as e:
                     # KEINE Wiederholung: Der Erstversuch hat schon `timeout`

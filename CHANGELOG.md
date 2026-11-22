@@ -1,5 +1,21 @@
 # Changelog zb-shared
 
+## v0.3.1 — 2026-11-22 — Gemini-Weiche in der Transkription (gemini-2.5-flash abgekündigt)
+
+`gemini-2.5-flash` ist auf Vertex seit 20.10.2026 abgekündigt. `vertex_transkript` versucht jetzt
+zuerst **`gemini-3.8-flash` am Multi-Regions-Endpunkt `eu`** (aiplatform.eu.rep.googleapis.com),
+dann wie bisher das alte Modell in `VERTEX_GEMINI_LOCATIONS` (EU). Gleiche Logik/ENV wie MA-App 972:
+
+- `KI_GEMINI_NEU` (Default `gemini-3.8-flash`, leer = Weiche aus, je Eintrag `modell|region`),
+  `KI_GEMINI_REGION` (Default `eu`), `KI_GEMINI_DENKSTUFE` (LOW), `KI_GEMINI_DENK_RESERVE` (4096).
+- EU-Linie: Ziel-Region nur `eu` oder EU-Einzelregion; `_endpoint` wirft bei Nicht-EU
+  (`SpracheingabeNichtVerfuegbar`), `global` gibt es nicht mehr.
+- 3.x-Parameter: ohne temperature/topP/topK, thinkingBudget → thinkingLevel, Ausgabegrenze + Reserve;
+  Denk-Teile (`thought`) fließen nicht in den Text.
+- Rückfall: HTTP-Fehler, leere Antwort oder MAX_TOKENS beim neuen Modell → altes Modell.
+  403/404 sperren das Ziel 30 min, 429 (nach Wiederholung) 5 min, je Prozess.
+- Tests: `tests/test_gemini_weiche.py` (9).
+
 ## v0.3.0 — 2026-11-22 — Modellweiche mit Ersatzliste (Sonnet 4.5 Abschaltung 30.11.2026)
 
 Google schaltet `claude-sonnet-4-5@20250929` auf Vertex AI am **30.11.2026** ab. Die Weiche der

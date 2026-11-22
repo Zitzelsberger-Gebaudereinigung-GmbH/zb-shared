@@ -337,5 +337,5 @@ def test_getter_vertex_liefert_mantel(monkeypatch):
 def test_weiche_stand():
     st = ki_client.weiche_stand()
     import zb_shared
-    assert st["zb_shared"] == zb_shared.__version__ == "0.3.0"
+    assert st["zb_shared"] == zb_shared.__version__ == "0.3.1"
     assert [x["modell"] for x in st["sonnet"]["liste"]] == [S55, S5, S46] and st["haiku"]["neu"] is None
