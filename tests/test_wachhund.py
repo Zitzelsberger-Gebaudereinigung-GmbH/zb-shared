@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Tests Wachhund (v0.4.0)."""
+"""Tests Wachhund (v0.4.2)."""
 import asyncio
 import base64
 import json
@@ -179,3 +179,70 @@ def test_asgi_seiten_und_freie_pfade_nie_gesperrt():
     assert _rufe(mw, "/api/x")[0] == 429
     for p in ("/", "/app.html", "/static/app.js", "/sw.js", "/api/config"):
         assert _rufe(mw, p)[0] != 429, p
+
+
+# ── v0.4.2: Befunde Kritiker-Review 20.12.2026 ──────────────────────────────
+def test_mit_kontoliste_umgeht_ein_erfundener_token_nichts():
+    mw = wh.Wachhund(_app, app_name="t", salz="s", modus="scharf")
+    mw.w.bekannte_setzen(["echt-1"])
+    falsch = "Bearer xxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    assert _rufe(mw, "/.env", auth=falsch)[0] == 404           # Honigtopf zählt trotz Kopfzeile
+    assert _rufe(mw, "/api/x", auth=falsch)[0] == 429           # Sperre greift
+    assert _rufe(mw, "/api/x", auth=_jwt("fremd"))[0] == 429    # unbekannte Kennung ebenso
+    assert _rufe(mw, "/ok", auth=_jwt("echt-1"))[0] == 200      # Mitarbeitende kommen durch
+
+
+def test_leere_kontoliste_wird_ignoriert():
+    w, _, _ = _w()
+    w.bekannte_setzen([])
+    assert w.bekannte is None
+
+
+def test_antworten_an_mitarbeitende_sperren_keine_adresse():
+    w, g, _ = _w()
+    for _ in range(wh.AUTH_FEHLER[0] + 5):
+        w.beobachte("5.5.5.5", "/api/chef", 403, angemeldet=True)
+    for _ in range(wh.SCAN_404[0] + 5):
+        w.beobachte("5.5.5.5", "/static/alt.js", 404, angemeldet=False, frei=True)
+    assert not [e for e in g if e["art"] == "sperre"]
+
+
+def test_beobachten_wendet_auch_geladene_sperren_nicht_an():
+    w, _, uhr = _w(modus="beobachten")
+    w.sperren_setzen([{"ip_hash": wh.ip_hash("6.6.6.6", w.salz), "bis": uhr.t + 600}])
+    assert w.gesperrt("6.6.6.6", False) is None
+
+
+def test_nullzeichen_und_steuerzeichen_aus_dem_pfad():
+    assert "\x00" not in wh._kurz_pfad("/.env\x00.bak\n")
+
+
+def test_ipv6_zaehlt_je_64er_netz_und_kaputte_kopfzeile():
+    assert wh.ip_hash("2001:db8:1:2::1", b"s") == wh.ip_hash("2001:db8:1:2:ffff::9", b"s")
+    assert wh.ip_hash("2001:db8:1:2::1", b"s") != wh.ip_hash("2001:db8:1:3::1", b"s")
+    sc = {"headers": [(b"cf-connecting-ip", b"nicht-ip")], "client": ("9.9.9.9", 1)}
+    assert wh.absender_ip(sc) == "9.9.9.9"
+
+
+def test_hart_verkuerzt_keine_lange_sperre():
+    w, _, uhr = _w()
+    w._sperren("4.4.4.4", "Honigtopf", stufe=3)
+    bis = w.sperren[wh.ip_hash("4.4.4.4", w.salz)]["bis"]
+    w._sperren("4.4.4.4", "401-Serie", hart=True)
+    assert w.sperren[wh.ip_hash("4.4.4.4", w.salz)]["bis"] >= bis
+
+
+def test_frische_sperre_ueberlebt_den_abgleich():
+    w, _, _ = _w()
+    w._sperren("3.3.3.3", "Honigtopf", stufe=3)
+    w.sperren_setzen([])                                         # DB kennt sie noch nicht
+    assert w.gesperrt("3.3.3.3", False) is not None
+
+
+def test_konto_alarm_nur_fuer_bekannte_und_nicht_auf_freien_pfaden():
+    g = []
+    mw = wh.Wachhund(_app, app_name="t", salz="s", melden=g.append, frei=("/ok",))
+    mw.w.bekannte_setzen(["echt-1"])
+    for _ in range(wh.KONTO_GESAMT[0] + 1):
+        _rufe(mw, "/ok", auth=_jwt("echt-1"))                    # freier Pfad → kein Zählen
+    assert not [e for e in g if e["art"] == "konto_menge"]

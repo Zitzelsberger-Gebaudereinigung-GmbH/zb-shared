@@ -1,5 +1,8 @@
 # Changelog zb-shared
 
+## 0.4.2 — 2026-12-20
+- Wachhund gehärtet nach Kritiker-Review: `Waechter.bekannte_setzen()` (nur echte Kontokennungen gelten als angemeldet — erfundener Bearer umgeht nichts mehr), Zähler nur für NICHT angemeldete Anfragen (403/401 an Mitarbeitende sperren keine Adresse), freie Pfade zählen nicht als Scan, Modus „beobachten“ wendet auch geladene Sperren nicht an, Steuerzeichen aus Pfaden, IPv6 je /64, ungültige Adress-Kopfzeile → Socket, „hart“ verkürzt keine Sperre, frische Sperren überleben den DB-Abgleich, Konto-Zähler nur für bekannte Konten und nicht auf freien/ausgenommenen Pfaden, keine doppelte Antwort, Statistik threadsicher.
+
 ## v0.4.1 — 2026-12-20 — Wachhund: Seiten/statische Dateien nie sperren (Carrier-NAT), Parameter `frei`
 
 ## v0.4.0 — 2026-12-20 — Wachhund: Schutz vor Angriffen von außen
