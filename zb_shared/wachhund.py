@@ -1,0 +1,439 @@
+# -*- coding: utf-8 -*-
+"""Wachhund — Schutz vor Angriffen von außen für alle Zitzelsberger-Apps (v0.4.0, 20.12.2026).
+
+WOZU
+----
+Konzept „Security-Agent Wachhund“ ([log-3335]): Nacht-Monitor und Monats-Selbsttest bemerken einen
+Angriff frühestens nachts. Der Wachhund sieht JEDE Anfrage und reagiert in Sekunden:
+
+* **Honigtopf-Pfade** (`/.env`, `/.git/…`, `/wp-login.php`, `*.php` …) ruft kein Mensch auf — wer sie
+  anfragt, ist ein Scanner: sofort 24 h Sperre (nur für nicht angemeldete Anfragen).
+* **Muster je Absender** in kurzen Fenstern: viele 404 (Pfad-Scan), viele 401/403 (Raten),
+  viele Fehlversuche an Anmelde-Pfaden (Code raten) → Sperre 15 min, Wiederholung 2 h, dann 24 h.
+* **Verteilte Angriffe**: sehr viele Anmelde-Fehlversuche über alle Absender → Ereignis „kritisch“
+  (keine Sperre — die träfe Unbeteiligte).
+* **Konto-Schutz** (W3): ein gültiges Konto ruft ungewöhnlich viel ab oder exportiert in Serie →
+  Ereignis „kritisch“ für den Menschen. Mitarbeitende werden NIE automatisch gesperrt.
+
+GRUNDSÄTZE
+----------
+* **Regeln entscheiden, keine KI.** Die KI (in der App) schreibt höchstens das Lagebild.
+* **Nur nicht angemeldete Anfragen werden gesperrt.** Mobilfunk-Kunden teilen sich oft eine Adresse
+  (Carrier-NAT). Ausnahme „hart“: Wer WÄHREND einer Sperre weiter in Serie 401 sammelt, ist kein
+  Mensch → 2 h für alle Anfragen dieser Adresse.
+* **Keine volle IP-Adresse gespeichert.** Ereignisse tragen `ip_kurz` (letztes Oktett/Gruppen weg)
+  und `ip_hash` (HMAC mit dem App-Salz). Sperren laufen über den Hash. Keine Inhalte, keine Abfrage-
+  parameter, Pfade gekürzt.
+* **Modus** `beobachten` (Standard): alles wird erkannt und gemeldet, aber nichts gesperrt
+  (`wuerde_sperren`). `scharf`: Sperren greifen. Der Modus kann eine Funktion sein (je Anfrage gelesen).
+* **Darf die App nie stören.** Jeder interne Fehler wird geschluckt und protokolliert; die Anfrage
+  läuft dann ungeprüft weiter. Kein Netz, keine Datenbank im Anfragepfad — Speichern macht die App
+  über den Rückruf `melden` (soll nur in eine Warteschlange legen).
+* **EIN Prozess.** Zähler liegen im Speicher. Bei mehreren Instanzen braucht es einen gemeinsamen
+  Speicher (dann Sperren über `sperren_setzen` aus der DB nachladen — das tut die MA-App ohnehin).
+* Die IP kommt aus `CF-Connecting-IP`/`True-Client-IP` (setzt der Cloudflare-Rand vor Render und
+  überschreibt Werte vom Client), sonst aus dem Socket — wie `oeffentlich_bremse` der MA-App.
+
+`/.wachhund-probe` beantwortet der Wachhund selbst (404 + `X-Wachhund: an; modus=…`) — daran prüft
+der Monats-Selbsttest von außen, dass er in jeder App läuft, ohne etwas auszulösen.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import ipaddress
+import json
+import logging
+import re
+import threading
+import time
+from collections import deque
+from typing import Callable, Iterable, Optional, Union
+
+_log = logging.getLogger("zb_shared.wachhund")
+
+PROBE_PFAD = "/.wachhund-probe"
+
+# Kein Pfad, den eine unserer Apps bedient. Neue Einträge nur, wenn sicher ist, dass KEINE App ihn nutzt.
+HONIGTOPF = re.compile(
+    r"(^/\.env|^/\.git(/|$)|^/\.svn(/|$)|^/\.hg(/|$)|^/\.aws(/|$)|^/\.ssh(/|$)|^/\.ds_store$|^/\.htpasswd"
+    r"|^/wp-(login|admin|content|includes|config)|/xmlrpc\.php|\.php\d?$|\.aspx?$|\.jsp$|\.cgi$"
+    r"|^/phpmyadmin|^/pma(/|$)|^/myadmin|^/server-status|^/actuator(/|$)|^/cgi-bin/|^/vendor/phpunit"
+    r"|^/boaform|^/hnap1|^/solr/|^/jenkins|^/druid/|^/console/|^/manager/html|^/telescope"
+    r"|\.(sql|bak|old|swp)$|^/backup(\.|/)|^/dump\.|^/config\.(json|ya?ml)$|^/web\.config$)",
+    re.I,
+)
+
+DAUER = {1: 15 * 60, 2: 2 * 3600, 3: 24 * 3600}
+HART_DAUER = 2 * 3600
+
+# Schwellen (Anzahl, Fenster in s). Kalibriert werden sie in den 14 Tagen „beobachten“.
+SCAN_404 = (40, 300)
+AUTH_FEHLER = (30, 300)
+LOGIN_FEHLER = (10, 600)
+LOGIN_VERTEILT = (150, 3600)
+HART_401 = (30, 600)
+KONTO_GESAMT = (1500, 600)
+KONTO_EXPORT = (40, 600)
+EXPORT_MUSTER = re.compile(r"(export|csv|xlsx|download|zip|\.pdf$|/pdf(/|$)|bulk|alle)", re.I)
+LOGIN_STATUS = (400, 401, 403, 422, 429)
+
+_MAX_EINTRAEGE = 50000
+
+
+def ip_kurz(ip: str) -> str:
+    """Gekürzte Adresse für Menschen: IPv4 ohne letztes Oktett, IPv6 nur die ersten 3 Gruppen."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return "?"
+    if a.version == 4:
+        t = str(a).split(".")
+        return ".".join(t[:3]) + ".x"
+    voll = a.exploded.split(":")
+    return ":".join(voll[:3]) + "::x"
+
+
+def ip_hash(ip: str, salz: bytes) -> str:
+    return hmac.new(salz, (ip or "?").encode(), hashlib.sha256).hexdigest()[:16]
+
+
+def ist_honigtopf(pfad: str) -> bool:
+    return bool(HONIGTOPF.search(pfad or ""))
+
+
+def _kurz_pfad(pfad: str) -> str:
+    p = (pfad or "/").split("?", 1)[0]
+    # lange IDs/Token im Pfad nicht speichern
+    p = re.sub(r"[0-9a-fA-F-]{20,}", "…", p)
+    return p[:120]
+
+
+class _Fenster:
+    """Gleitende Zähler je Schlüssel."""
+
+    def __init__(self):
+        self.d: dict = {}
+
+    def zaehle(self, schluessel, jetzt: float, fenster: int) -> int:
+        q = self.d.get(schluessel)
+        if q is None:
+            if len(self.d) > _MAX_EINTRAEGE:
+                self.d.clear()
+            q = self.d[schluessel] = deque()
+        while q and q[0] <= jetzt - fenster:
+            q.popleft()
+        q.append(jetzt)
+        return len(q)
+
+    def leeren(self, schluessel) -> None:
+        self.d.pop(schluessel, None)
+
+
+class Waechter:
+    """Die Regel-Maschine — ohne ASGI, damit sie sich direkt testen lässt."""
+
+    def __init__(self, app_name: str, salz: Union[str, bytes], *,
+                 modus: Union[str, Callable[[], str]] = "beobachten",
+                 melden: Optional[Callable[[dict], None]] = None,
+                 login_pfade: Iterable[str] = (),
+                 uhr: Callable[[], float] = time.time):
+        self.app = app_name
+        self.salz = salz.encode() if isinstance(salz, str) else (salz or b"zb-wachhund")
+        self._modus = modus
+        self._melden = melden
+        self.login_pfade = tuple(login_pfade)
+        self.uhr = uhr
+        self._lock = threading.Lock()
+        self._f = _Fenster()
+        self.sperren: dict[str, dict] = {}        # ip_hash -> {stufe, bis, hart, grund, ip_kurz}
+        self._letzte_stufe: dict[str, tuple] = {}  # ip_hash -> (stufe, zeit) für die Steigerung
+        self._gemeldet: dict = {}                  # Drossel: schluessel -> zeit
+        self.stat = {"anfragen": 0, "abgewiesen": 0, "honigtopf": 0, "sperren": 0, "kritisch": 0,
+                     "konto_spitze": 0, "seit": self.uhr()}
+
+    # ── Modus / Hilfen ─────────────────────────────────────────────────────────
+    @property
+    def modus(self) -> str:
+        try:
+            m = self._modus() if callable(self._modus) else self._modus
+        except Exception:                                   # noqa: BLE001
+            m = "beobachten"
+        return "scharf" if str(m).strip().lower() == "scharf" else "beobachten"
+
+    def _melde(self, e: dict, drossel: Optional[tuple] = None, sekunden: int = 600) -> None:
+        if drossel is not None:
+            t = self._gemeldet.get(drossel)
+            if t and self.uhr() - t < sekunden:
+                return
+            if len(self._gemeldet) > _MAX_EINTRAEGE:
+                self._gemeldet.clear()
+            self._gemeldet[drossel] = self.uhr()
+        e.setdefault("app", self.app)
+        e.setdefault("zeit", self.uhr())
+        e.setdefault("modus", self.modus)
+        if e.get("schwere") == "kritisch":
+            self.stat["kritisch"] += 1
+        if self._melden:
+            try:
+                self._melden(e)
+            except Exception:                               # noqa: BLE001
+                _log.exception("Wachhund: Melden fehlgeschlagen")
+
+    def _ist_login(self, pfad: str) -> bool:
+        return any(pfad.startswith(p) for p in self.login_pfade)
+
+    # ── Sperren ───────────────────────────────────────────────────────────────
+    def gesperrt(self, ip: str, angemeldet: bool) -> Optional[dict]:
+        """Aktive Sperre für diese Adresse (unabhängig vom Modus), sonst None."""
+        h = ip_hash(ip, self.salz)
+        s = self.sperren.get(h)
+        if not s:
+            return None
+        if s["bis"] <= self.uhr():
+            self.sperren.pop(h, None)
+            return None
+        if angemeldet and not s.get("hart"):
+            return None
+        return s
+
+    def _sperren(self, ip: str, grund: str, *, stufe: Optional[int] = None, hart: bool = False,
+                 anzahl: int = 0, pfad: str = "") -> None:
+        h = ip_hash(ip, self.salz)
+        jetzt = self.uhr()
+        if stufe is None:
+            vorher = self._letzte_stufe.get(h)
+            stufe = min(3, vorher[0] + 1) if vorher and jetzt - vorher[1] < 86400 else 1
+        dauer = HART_DAUER if hart else DAUER[stufe]
+        alt = self.sperren.get(h)
+        if alt and alt["bis"] >= jetzt + dauer and (alt.get("hart") or not hart):
+            return                                          # schon mindestens so streng gesperrt
+        scharf = self.modus == "scharf"
+        vorher = self._letzte_stufe.get(h)
+        if not scharf and vorher and vorher[0] >= stufe and jetzt - vorher[1] < dauer:
+            return                                          # beobachten: dieselbe Sperre nicht dauernd melden
+        if len(self._letzte_stufe) > _MAX_EINTRAEGE:
+            self._letzte_stufe.clear()
+        self._letzte_stufe[h] = (stufe, jetzt)
+        s = {"stufe": stufe, "bis": jetzt + dauer, "hart": hart, "grund": grund, "ip_kurz": ip_kurz(ip)}
+        if scharf:
+            self.sperren[h] = s
+        self.stat["sperren"] += 1
+        self._melde({"art": "sperre", "schwere": "warn", "grund": grund, "ip_kurz": s["ip_kurz"],
+                     "ip_hash": h, "stufe": stufe, "hart": hart, "bis": s["bis"], "anzahl": anzahl,
+                     "pfad": _kurz_pfad(pfad), "wuerde_sperren": not scharf})
+
+    def sperren_setzen(self, liste: Iterable[dict]) -> None:
+        """Sperren aus der Datenbank übernehmen (überlebt Neustarts, Aufheben per Knopf).
+        Erwartet {ip_hash, bis (epoch s), stufe, hart, grund, ip_kurz}. Ersetzt den Bestand."""
+        neu = {}
+        jetzt = self.uhr()
+        for s in liste or ():
+            try:
+                if float(s["bis"]) > jetzt:
+                    neu[str(s["ip_hash"])] = {"stufe": int(s.get("stufe") or 1), "bis": float(s["bis"]),
+                                              "hart": bool(s.get("hart")), "grund": s.get("grund") or "",
+                                              "ip_kurz": s.get("ip_kurz") or "?"}
+            except (KeyError, TypeError, ValueError):
+                continue
+        with self._lock:
+            self.sperren = neu
+
+    def aufheben(self, h: str) -> None:
+        with self._lock:
+            self.sperren.pop(h, None)
+            self._letzte_stufe.pop(h, None)
+
+    # ── Beobachten ────────────────────────────────────────────────────────────
+    def beobachte(self, ip: str, pfad: str, status: int, *, angemeldet: bool, methode: str = "GET",
+                  war_gesperrt: bool = False) -> None:
+        jetzt = self.uhr()
+        h = None
+        with self._lock:
+            self.stat["anfragen"] += 1
+            if ist_honigtopf(pfad):
+                self.stat["honigtopf"] += 1
+                h = ip_hash(ip, self.salz)
+                self._melde({"art": "honigtopf", "schwere": "info", "ip_kurz": ip_kurz(ip), "ip_hash": h,
+                             "pfad": _kurz_pfad(pfad), "status": status, "methode": methode},
+                            drossel=("hg", h))
+                if not angemeldet:
+                    self._sperren(ip, "Honigtopf", stufe=3, pfad=pfad)
+                return
+            if war_gesperrt:
+                if status == 401 and self._f.zaehle(("hart", ip), jetzt, HART_401[1]) >= HART_401[0]:
+                    self._f.leeren(("hart", ip))
+                    self._sperren(ip, "401-Serie während Sperre", hart=True, anzahl=HART_401[0], pfad=pfad)
+                return
+            if status == 404 and not angemeldet:
+                n = self._f.zaehle(("404", ip), jetzt, SCAN_404[1])
+                if n >= SCAN_404[0]:
+                    self._f.leeren(("404", ip))
+                    self._sperren(ip, "Pfad-Scan (viele 404)", anzahl=n, pfad=pfad)
+            if status in (401, 403):
+                n = self._f.zaehle(("auth", ip), jetzt, AUTH_FEHLER[1])
+                if n >= AUTH_FEHLER[0]:
+                    self._f.leeren(("auth", ip))
+                    self._sperren(ip, "Viele abgewiesene Anmeldungen (401/403)", anzahl=n, pfad=pfad)
+            if self._ist_login(pfad) and status in LOGIN_STATUS:
+                n = self._f.zaehle(("login", ip), jetzt, LOGIN_FEHLER[1])
+                if n >= LOGIN_FEHLER[0]:
+                    self._f.leeren(("login", ip))
+                    self._sperren(ip, "Anmelde-Code raten", anzahl=n, pfad=pfad)
+                g = self._f.zaehle(("login_alle",), jetzt, LOGIN_VERTEILT[1])
+                if g >= LOGIN_VERTEILT[0]:
+                    self._melde({"art": "verteilt", "schwere": "kritisch", "anzahl": g,
+                                 "pfad": _kurz_pfad(pfad),
+                                 "grund": f"{g} Anmelde-Fehlversuche in {LOGIN_VERTEILT[1] // 60} min "
+                                          "über viele Adressen"}, drossel=("verteilt",), sekunden=3600)
+
+    def konto(self, konto_id: str, pfad: str, status: int) -> None:
+        """W3: nur erfolgreiche Abrufe gültiger Konten zählen (eine gefälschte Kennung bekommt 401)."""
+        if not konto_id or status >= 300:
+            return
+        jetzt = self.uhr()
+        with self._lock:
+            n = self._f.zaehle(("konto", konto_id), jetzt, KONTO_GESAMT[1])
+            if n > self.stat["konto_spitze"]:
+                self.stat["konto_spitze"] = n               # nur der Höchstwert, ohne Person
+            if n >= KONTO_GESAMT[0]:
+                self._melde({"art": "konto_menge", "schwere": "kritisch", "konto": konto_id, "anzahl": n,
+                             "pfad": _kurz_pfad(pfad),
+                             "grund": f"{n} Abrufe in {KONTO_GESAMT[1] // 60} min über ein Konto"},
+                            drossel=("km", konto_id), sekunden=3600)
+            if EXPORT_MUSTER.search(pfad or ""):
+                m = self._f.zaehle(("export", konto_id), jetzt, KONTO_EXPORT[1])
+                if m >= KONTO_EXPORT[0]:
+                    self._melde({"art": "konto_export", "schwere": "kritisch", "konto": konto_id,
+                                 "anzahl": m, "pfad": _kurz_pfad(pfad),
+                                 "grund": f"{m} Exporte/Downloads in {KONTO_EXPORT[1] // 60} min über ein Konto"},
+                                drossel=("ke", konto_id), sekunden=3600)
+
+    def statistik(self) -> dict:
+        jetzt = self.uhr()
+        aktiv = [dict(s, ip_hash=h) for h, s in self.sperren.items() if s["bis"] > jetzt]
+        return dict(self.stat, modus=self.modus, sperren_aktiv=len(aktiv))
+
+
+# ── ASGI-Mittelschicht ────────────────────────────────────────────────────────
+def _kopf(scope, name: bytes) -> str:
+    for k, v in scope.get("headers") or ():
+        if k == name:
+            try:
+                return v.decode("latin-1").strip()
+            except Exception:                               # noqa: BLE001
+                return ""
+    return ""
+
+
+def absender_ip(scope) -> str:
+    for k in (b"cf-connecting-ip", b"true-client-ip"):
+        v = _kopf(scope, k)
+        if v:
+            return v[:64]
+    c = scope.get("client")
+    return (c[0] if c else "?")[:64]
+
+
+def angemeldet_standard(scope) -> bool:
+    """Trägt die Anfrage überhaupt eine Anmeldung? (Gültigkeit prüft die App selbst.)"""
+    a = _kopf(scope, b"authorization")
+    return a.lower().startswith("bearer ") and len(a) > 20
+
+
+def konto_aus_jwt(scope) -> Optional[str]:
+    """`sub` aus dem Bearer-JWT, UNGEPRÜFT — nur zum Zählen; gezählt wird nur bei Erfolg (<300)."""
+    a = _kopf(scope, b"authorization")
+    if not a.lower().startswith("bearer "):
+        return None
+    teile = a[7:].strip().split(".")
+    if len(teile) != 3:
+        return None
+    import base64
+    try:
+        roh = teile[1] + "=" * (-len(teile[1]) % 4)
+        sub = json.loads(base64.urlsafe_b64decode(roh.encode()).decode()).get("sub")
+        return str(sub)[:64] if sub else None
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+class Wachhund:
+    """ASGI-Mittelschicht. Einbau (FastAPI/Starlette):
+
+        from zb_shared.wachhund import Wachhund
+        app.add_middleware(Wachhund, app_name="kundenportal", salz=os.getenv("WACHHUND_SALZ", ""))
+
+    Optional: modus (str|callable), melden (callable), login_pfade, ausnahmen (Pfad-Präfixe, die nie
+    gesperrt werden, z. B. interne Cron-Aufrufe), angemeldet (callable(scope)), konto (callable(scope)),
+    waechter (eine vorhandene Waechter-Instanz, z. B. um sie in der App abzufragen).
+    """
+
+    def __init__(self, app, *, app_name: str = "app", salz: Union[str, bytes] = "",
+                 modus: Union[str, Callable[[], str]] = "beobachten",
+                 melden: Optional[Callable[[dict], None]] = None,
+                 login_pfade: Iterable[str] = (), ausnahmen: Iterable[str] = (),
+                 angemeldet: Callable = angemeldet_standard, konto: Optional[Callable] = konto_aus_jwt,
+                 waechter: Optional[Waechter] = None):
+        self.app = app
+        self.w = waechter or Waechter(app_name, salz or app_name, modus=modus, melden=melden,
+                                      login_pfade=login_pfade)
+        self.ausnahmen = tuple(ausnahmen)
+        self.angemeldet = angemeldet
+        self.konto = konto
+
+    async def _antwort(self, send, status: int, text: str, extra: list) -> None:
+        body = json.dumps({"detail": text}, ensure_ascii=False).encode()
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", b"application/json; charset=utf-8"),
+                                (b"content-length", str(len(body)).encode()),
+                                (b"cache-control", b"no-store")] + extra})
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            return await self.app(scope, receive, send)
+        try:
+            pfad = scope.get("path") or "/"
+            ip = absender_ip(scope)
+            angem = bool(self.angemeldet(scope))
+            methode = scope.get("method") or "GET"
+            if pfad == PROBE_PFAD:
+                return await self._antwort(send, 404, "Nicht gefunden.",
+                                           [(b"x-wachhund", f"an; modus={self.w.modus}".encode())])
+            ausgenommen = any(pfad.startswith(p) for p in self.ausnahmen)
+            # Sperre für die Adresse (auch wenn sie für angemeldete Anfragen nicht greift)
+            sperre = None if ausgenommen else self.w.gesperrt(ip, False)
+            if sperre is not None and (not angem or sperre.get("hart")):
+                rest = max(1, int(sperre["bis"] - self.w.uhr()))
+                self.w.stat["abgewiesen"] += 1
+                return await self._antwort(send, 429, "Zu viele Anfragen. Bitte später erneut versuchen.",
+                                           [(b"retry-after", str(rest).encode())])
+            if ist_honigtopf(pfad) and not ausgenommen:
+                self.w.beobachte(ip, pfad, 404, angemeldet=angem, methode=methode)
+                return await self._antwort(send, 404, "Nicht gefunden.", [])
+        except Exception:                                   # noqa: BLE001
+            _log.exception("Wachhund: Vorprüfung fehlgeschlagen — Anfrage läuft ungeprüft weiter")
+            return await self.app(scope, receive, send)
+
+        status_box = {"s": 500}
+
+        async def _senden(msg):
+            if msg.get("type") == "http.response.start":
+                status_box["s"] = int(msg.get("status") or 500)
+            await send(msg)
+
+        try:
+            await self.app(scope, receive, _senden)
+        finally:
+            try:
+                st = status_box["s"]
+                if not ausgenommen:
+                    self.w.beobachte(ip, pfad, st, angemeldet=angem, methode=methode,
+                                     war_gesperrt=sperre is not None)
+                if self.konto and st < 300:
+                    k = self.konto(scope)
+                    if k:
+                        self.w.konto(k, pfad, st)
+            except Exception:                               # noqa: BLE001
+                _log.exception("Wachhund: Nachprüfung fehlgeschlagen")
