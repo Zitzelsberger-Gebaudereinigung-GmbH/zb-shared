@@ -1,5 +1,19 @@
 # Changelog zb-shared
 
+## v0.4.0 — 2026-12-20 — Wachhund: Schutz vor Angriffen von außen
+
+Neu **`zb_shared.wachhund`** (rein additiv, keine neuen Abhängigkeiten): ASGI-Mittelschicht +
+Regel-Maschine `Waechter` für alle Apps (Konzept „Security-Agent Wachhund“, KMS log-3335).
+
+- Honigtopf-Pfade (`/.env`, `/.git/`, `*.php` …) → 24 h Sperre; Pfad-Scan (40×404/5 min),
+  401/403-Serie (30/5 min), Anmelde-Code raten (10/10 min) → 15 min, 2 h, 24 h.
+- Nur NICHT angemeldete Anfragen werden gesperrt; „hart“ (alle Anfragen, 2 h) erst bei 401-Serie
+  während einer Sperre. Verteilte Anmelde-Angriffe und Konto-Massenabrufe/-Exporte → Ereignis
+  „kritisch“, keine Sperre.
+- Modus `beobachten` (Standard) / `scharf`; keine volle IP in Ereignissen (`ip_kurz` + HMAC-`ip_hash`).
+- `/.wachhund-probe` → 404 + `X-Wachhund: an; modus=…` für den Monats-Selbsttest.
+- Tests: `tests/test_wachhund.py` (12).
+
 ## v0.3.1 — 2026-11-22 — Gemini-Weiche in der Transkription (gemini-2.5-flash abgekündigt)
 
 `gemini-2.5-flash` ist auf Vertex seit 20.10.2026 abgekündigt. `vertex_transkript` versucht jetzt
