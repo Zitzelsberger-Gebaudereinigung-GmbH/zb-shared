@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Wachhund — Schutz vor Angriffen von außen für alle Zitzelsberger-Apps (v0.4.0, 20.12.2026).
+"""Wachhund — Schutz vor Angriffen von außen für alle Zitzelsberger-Apps (v0.4.2, 20.12.2026).
 
 WOZU
 ----
@@ -99,8 +99,20 @@ def ip_kurz(ip: str) -> str:
     return ":".join(voll[:3]) + "::x"
 
 
+def ip_schluessel(ip: str) -> str:
+    """Zähl-/Sperrschlüssel: IPv4 voll, IPv6 als /64-Netz (sonst wechselt ein Angreifer die Adresse
+    in seinem Netz bei jeder Anfrage und läuft an jeder Sperre vorbei)."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip or "?"
+    if a.version == 6:
+        return str(ipaddress.ip_network(f"{a}/64", strict=False))
+    return str(a)
+
+
 def ip_hash(ip: str, salz: bytes) -> str:
-    return hmac.new(salz, (ip or "?").encode(), hashlib.sha256).hexdigest()[:16]
+    return hmac.new(salz, ip_schluessel(ip).encode(), hashlib.sha256).hexdigest()[:16]
 
 
 def ist_honigtopf(pfad: str) -> bool:
@@ -109,6 +121,7 @@ def ist_honigtopf(pfad: str) -> bool:
 
 def _kurz_pfad(pfad: str) -> str:
     p = (pfad or "/").split("?", 1)[0]
+    p = re.sub(r"[\x00-\x1f\x7f]", "", p)      # Steuerzeichen (z. B. %00) bricht sonst die Datenbank
     # lange IDs/Token im Pfad nicht speichern
     p = re.sub(r"[0-9a-fA-F-]{20,}", "…", p)
     return p[:120]
@@ -154,6 +167,7 @@ class Waechter:
         self.sperren: dict[str, dict] = {}        # ip_hash -> {stufe, bis, hart, grund, ip_kurz}
         self._letzte_stufe: dict[str, tuple] = {}  # ip_hash -> (stufe, zeit) für die Steigerung
         self._gemeldet: dict = {}                  # Drossel: schluessel -> zeit
+        self.bekannte: Optional[frozenset] = None  # gültige Kontokennungen (sub); None = nicht genutzt
         self.stat = {"anfragen": 0, "abgewiesen": 0, "honigtopf": 0, "sperren": 0, "kritisch": 0,
                      "konto_spitze": 0, "seit": self.uhr()}
 
@@ -188,15 +202,28 @@ class Waechter:
     def _ist_login(self, pfad: str) -> bool:
         return any(pfad.startswith(p) for p in self.login_pfade)
 
+    def bekannte_setzen(self, kennungen: Iterable[str]) -> None:
+        """Kennungen (JWT-`sub`) aller gültigen Konten, z. B. aktive Mitarbeitende. Ist die Liste gesetzt,
+        gilt eine Anfrage nur dann als angemeldet, wenn ihr Token eine dieser Kennungen trägt — ein
+        erfundener Token („Bearer xxxx…“) zählt dann wie eine anonyme Anfrage. Eine leere Liste wird
+        ignoriert (sonst sperrte ein Ladefehler alle aus)."""
+        neu = frozenset(str(k) for k in (kennungen or ()) if k)
+        if neu:
+            self.bekannte = neu
+
     # ── Sperren ───────────────────────────────────────────────────────────────
     def gesperrt(self, ip: str, angemeldet: bool) -> Optional[dict]:
-        """Aktive Sperre für diese Adresse (unabhängig vom Modus), sonst None."""
+        """Aktive Sperre für diese Adresse, sonst None. Im Modus „beobachten“ sperrt nichts — auch
+        keine aus der Datenbank geladene Sperre (Rückschalten muss sofort wirken)."""
+        if self.modus != "scharf":
+            return None
         h = ip_hash(ip, self.salz)
         s = self.sperren.get(h)
         if not s:
             return None
         if s["bis"] <= self.uhr():
-            self.sperren.pop(h, None)
+            with self._lock:
+                self.sperren.pop(h, None)
             return None
         if angemeldet and not s.get("hart"):
             return None
@@ -220,7 +247,9 @@ class Waechter:
         if len(self._letzte_stufe) > _MAX_EINTRAEGE:
             self._letzte_stufe.clear()
         self._letzte_stufe[h] = (stufe, jetzt)
-        s = {"stufe": stufe, "bis": jetzt + dauer, "hart": hart, "grund": grund, "ip_kurz": ip_kurz(ip)}
+        bis = max(jetzt + dauer, alt["bis"]) if alt else jetzt + dauer   # „hart“ verkürzt nie eine längere Sperre
+        s = {"stufe": max(stufe, alt["stufe"]) if alt else stufe, "bis": bis, "hart": hart or bool(alt and alt.get("hart")),
+             "grund": grund, "ip_kurz": ip_kurz(ip), "seit": jetzt}
         if scharf:
             self.sperren[h] = s
         self.stat["sperren"] += 1
@@ -230,9 +259,14 @@ class Waechter:
 
     def sperren_setzen(self, liste: Iterable[dict]) -> None:
         """Sperren aus der Datenbank übernehmen (überlebt Neustarts, Aufheben per Knopf).
-        Erwartet {ip_hash, bis (epoch s), stufe, hart, grund, ip_kurz}. Ersetzt den Bestand."""
+        Erwartet {ip_hash, bis (epoch s), stufe, hart, grund, ip_kurz}. Ersetzt den Bestand — außer
+        Sperren, die hier in den letzten 2 Minuten entstanden und noch nicht gespeichert sein können."""
         neu = {}
         jetzt = self.uhr()
+        with self._lock:
+            for h, s in self.sperren.items():
+                if jetzt - float(s.get("seit") or 0) < 120 and s["bis"] > jetzt:
+                    neu[h] = s
         for s in liste or ():
             try:
                 if float(s["bis"]) > jetzt:
@@ -251,7 +285,9 @@ class Waechter:
 
     # ── Beobachten ────────────────────────────────────────────────────────────
     def beobachte(self, ip: str, pfad: str, status: int, *, angemeldet: bool, methode: str = "GET",
-                  war_gesperrt: bool = False) -> None:
+                  war_gesperrt: bool = False, frei: bool = False) -> None:
+        """Zählt nur NICHT angemeldete Anfragen (Antworten an Mitarbeitende — 403 fehlende Rolle, 401
+        abgelaufenes Token — dürfen keine Adresse sperren). Seiten/freie Pfade zählen nicht als Scan."""
         jetzt = self.uhr()
         h = None
         with self._lock:
@@ -266,16 +302,18 @@ class Waechter:
                     self._sperren(ip, "Honigtopf", stufe=3, pfad=pfad)
                 return
             if war_gesperrt:
-                if status == 401 and self._f.zaehle(("hart", ip), jetzt, HART_401[1]) >= HART_401[0]:
+                if status == 401 and angemeldet and self.bekannte is None and self._f.zaehle(("hart", ip), jetzt, HART_401[1]) >= HART_401[0]:
                     self._f.leeren(("hart", ip))
                     self._sperren(ip, "401-Serie während Sperre", hart=True, anzahl=HART_401[0], pfad=pfad)
                 return
-            if status == 404 and not angemeldet:
+            if angemeldet:
+                return
+            if status == 404 and not frei:
                 n = self._f.zaehle(("404", ip), jetzt, SCAN_404[1])
                 if n >= SCAN_404[0]:
                     self._f.leeren(("404", ip))
                     self._sperren(ip, "Pfad-Scan (viele 404)", anzahl=n, pfad=pfad)
-            if status in (401, 403):
+            if status in (401, 403) and not frei:
                 n = self._f.zaehle(("auth", ip), jetzt, AUTH_FEHLER[1])
                 if n >= AUTH_FEHLER[0]:
                     self._f.leeren(("auth", ip))
@@ -316,7 +354,9 @@ class Waechter:
 
     def statistik(self) -> dict:
         jetzt = self.uhr()
-        aktiv = [dict(s, ip_hash=h) for h, s in self.sperren.items() if s["bis"] > jetzt]
+        with self._lock:
+            kopie = dict(self.sperren)
+        aktiv = [h for h, s in kopie.items() if s["bis"] > jetzt]
         return dict(self.stat, modus=self.modus, sperren_aktiv=len(aktiv))
 
 
@@ -333,9 +373,12 @@ def _kopf(scope, name: bytes) -> str:
 
 def absender_ip(scope) -> str:
     for k in (b"cf-connecting-ip", b"true-client-ip"):
-        v = _kopf(scope, k)
+        v = _kopf(scope, k)[:64]
         if v:
-            return v[:64]
+            try:
+                return str(ipaddress.ip_address(v))
+            except ValueError:
+                break                                        # kein gültiges Format → Socket-Adresse
     c = scope.get("client")
     return (c[0] if c else "?")[:64]
 
@@ -400,10 +443,13 @@ class Wachhund:
     async def __call__(self, scope, receive, send):
         if scope.get("type") != "http":
             return await self.app(scope, receive, send)
+        beantwortet = False
         try:
             pfad = scope.get("path") or "/"
             ip = absender_ip(scope)
-            angem = bool(self.angemeldet(scope))
+            sub = konto_aus_jwt(scope) if self.w.bekannte is not None else None
+            angem = bool(sub and sub in self.w.bekannte) if self.w.bekannte is not None \
+                else bool(self.angemeldet(scope))
             methode = scope.get("method") or "GET"
             if pfad == PROBE_PFAD:
                 return await self._antwort(send, 404, "Nicht gefunden.",
@@ -412,15 +458,20 @@ class Wachhund:
             # Sperre für die Adresse (auch wenn sie für angemeldete Anfragen nicht greift)
             ist_frei = bool(FREI_STANDARD.match(pfad)) or any(pfad.startswith(p) for p in self.frei)
             sperre = None if (ausgenommen or ist_frei) else self.w.gesperrt(ip, False)
-            if sperre is not None and (not angem or sperre.get("hart")):
+            hart_greift = bool(sperre and sperre.get("hart")) and self.w.bekannte is None
+            if sperre is not None and (not angem or hart_greift):
                 rest = max(1, int(sperre["bis"] - self.w.uhr()))
                 self.w.stat["abgewiesen"] += 1
+                beantwortet = True
                 return await self._antwort(send, 429, "Zu viele Anfragen. Bitte später erneut versuchen.",
                                            [(b"retry-after", str(rest).encode())])
             if ist_honigtopf(pfad) and not ausgenommen:
                 self.w.beobachte(ip, pfad, 404, angemeldet=angem, methode=methode)
+                beantwortet = True
                 return await self._antwort(send, 404, "Nicht gefunden.", [])
         except Exception:                                   # noqa: BLE001
+            if beantwortet:                                 # Antwort lief schon an (z. B. Client weg)
+                return
             _log.exception("Wachhund: Vorprüfung fehlgeschlagen — Anfrage läuft ungeprüft weiter")
             return await self.app(scope, receive, send)
 
@@ -438,8 +489,11 @@ class Wachhund:
                 st = status_box["s"]
                 if not ausgenommen:
                     self.w.beobachte(ip, pfad, st, angemeldet=angem, methode=methode,
-                                     war_gesperrt=sperre is not None)
-                if self.konto and st < 300:
+                                     war_gesperrt=sperre is not None, frei=ist_frei)
+                # Konto-Zähler nur für echte Schnittstellen-Abrufe; mit Kontoliste nur für bekannte Konten
+                # (ein gefälschter `sub` auf einem offenen Pfad darf keinen Alarm gegen eine Kollegin auslösen).
+                if self.konto and st < 300 and not ist_frei and not ausgenommen \
+                        and (self.w.bekannte is None or angem):
                     k = self.konto(scope)
                     if k:
                         self.w.konto(k, pfad, st)
