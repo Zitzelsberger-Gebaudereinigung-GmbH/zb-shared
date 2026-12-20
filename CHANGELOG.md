@@ -1,5 +1,7 @@
 # Changelog zb-shared
 
+## v0.4.1 — 2026-12-20 — Wachhund: Seiten/statische Dateien nie sperren (Carrier-NAT), Parameter `frei`
+
 ## v0.4.0 — 2026-12-20 — Wachhund: Schutz vor Angriffen von außen
 
 Neu **`zb_shared.wachhund`** (rein additiv, keine neuen Abhängigkeiten): ASGI-Mittelschicht +
