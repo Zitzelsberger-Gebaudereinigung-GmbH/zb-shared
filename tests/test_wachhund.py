@@ -171,3 +171,11 @@ def test_asgi_ausnahmen_und_fehler_schlucken():
 
     mw2 = wh.Wachhund(_app, app_name="t", salz="s", angemeldet=kaputt)
     assert _rufe(mw2, "/ok")[0] == 200                          # interner Fehler stört nie
+
+
+def test_asgi_seiten_und_freie_pfade_nie_gesperrt():
+    mw = wh.Wachhund(_app, app_name="t", salz="s", modus="scharf", frei=("/api/config",))
+    _rufe(mw, "/.env")
+    assert _rufe(mw, "/api/x")[0] == 429
+    for p in ("/", "/app.html", "/static/app.js", "/sw.js", "/api/config"):
+        assert _rufe(mw, p)[0] != 429, p

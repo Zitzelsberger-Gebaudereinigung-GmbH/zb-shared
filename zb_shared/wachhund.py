@@ -80,6 +80,11 @@ LOGIN_STATUS = (400, 401, 403, 422, 429)
 
 _MAX_EINTRAEGE = 50000
 
+#: Werden beobachtet, aber NIE gesperrt: Seiten und statische Dateien laden auch Mitarbeitende ohne
+#: Anmelde-Kopfzeile. Hinter einer Mobilfunk-Adresse (Carrier-NAT) mit einem Scanner dürfen sie die App
+#: trotzdem öffnen können. Geschützt werden die Schnittstellen.
+FREI_STANDARD = re.compile(r"^/($|static/|sw\.js$|favicon|robots\.txt$|[^/]+\.(html?|js|css|png|svg|ico|webmanifest|txt)$)", re.I)
+
 
 def ip_kurz(ip: str) -> str:
     """Gekürzte Adresse für Menschen: IPv4 ohne letztes Oktett, IPv6 nur die ersten 3 Gruppen."""
@@ -364,21 +369,23 @@ class Wachhund:
         from zb_shared.wachhund import Wachhund
         app.add_middleware(Wachhund, app_name="kundenportal", salz=os.getenv("WACHHUND_SALZ", ""))
 
-    Optional: modus (str|callable), melden (callable), login_pfade, ausnahmen (Pfad-Präfixe, die nie
-    gesperrt werden, z. B. interne Cron-Aufrufe), angemeldet (callable(scope)), konto (callable(scope)),
+    Optional: modus (str|callable), melden (callable), login_pfade, ausnahmen (Pfad-Präfixe, die weder
+    gezählt noch gesperrt werden, z. B. interne Cron-Aufrufe), frei (Präfixe, die gezählt, aber nie
+    gesperrt werden — zusätzlich zu Seiten/statischen Dateien, z. B. /api/config), angemeldet (callable(scope)), konto (callable(scope)),
     waechter (eine vorhandene Waechter-Instanz, z. B. um sie in der App abzufragen).
     """
 
     def __init__(self, app, *, app_name: str = "app", salz: Union[str, bytes] = "",
                  modus: Union[str, Callable[[], str]] = "beobachten",
                  melden: Optional[Callable[[dict], None]] = None,
-                 login_pfade: Iterable[str] = (), ausnahmen: Iterable[str] = (),
+                 login_pfade: Iterable[str] = (), ausnahmen: Iterable[str] = (), frei: Iterable[str] = (),
                  angemeldet: Callable = angemeldet_standard, konto: Optional[Callable] = konto_aus_jwt,
                  waechter: Optional[Waechter] = None):
         self.app = app
         self.w = waechter or Waechter(app_name, salz or app_name, modus=modus, melden=melden,
                                       login_pfade=login_pfade)
         self.ausnahmen = tuple(ausnahmen)
+        self.frei = tuple(frei)
         self.angemeldet = angemeldet
         self.konto = konto
 
@@ -403,7 +410,8 @@ class Wachhund:
                                            [(b"x-wachhund", f"an; modus={self.w.modus}".encode())])
             ausgenommen = any(pfad.startswith(p) for p in self.ausnahmen)
             # Sperre für die Adresse (auch wenn sie für angemeldete Anfragen nicht greift)
-            sperre = None if ausgenommen else self.w.gesperrt(ip, False)
+            ist_frei = bool(FREI_STANDARD.match(pfad)) or any(pfad.startswith(p) for p in self.frei)
+            sperre = None if (ausgenommen or ist_frei) else self.w.gesperrt(ip, False)
             if sperre is not None and (not angem or sperre.get("hart")):
                 rest = max(1, int(sperre["bis"] - self.w.uhr()))
                 self.w.stat["abgewiesen"] += 1
