@@ -15,6 +15,13 @@ Wachhund gehärtet nach Plenum-Code-Review (4 Fremd-KIs, gegengeprüft, `plenum-
   (`stat["ueberlauf_ignoriert"]`) und EINMAL ein Ereignis `art="ueberlauf"` melden. Globale Zähler behalten Platz.
 - **Honigtopf:** doppelte Schrägstriche (`//.env`) werden vor der Prüfung zusammengefasst.
 - Interne Fehler zählen in `stat["fehler"]` (Fail-open bleibt).
+- Nach Codex-Gegenprüfung 3: **Pfade strikt bereinigt** (`_kurz_pfad`: Abfrage/Fragment weg, jeder Abschnitt mit
+  Ziffer, „@“, Großbuchstaben, „%“ oder > 24 Zeichen → „…“, höchstens 8 Abschnitte) — gilt für DB, Log und Anzeige.
+- **Anmeldung erst bestätigt bei Antwort < 400** (403 nur mit Konto aus der Kontoliste); während einer Sperre zählt
+  jede unbestätigte 4xx-Antwort zur Hart-Serie (Scan mit erfundener Kopfzeile).
+- **Hart wirkt höchstens 2 h** (`hart_bis`, auch aus `erstellt` beim DB-Abgleich), nicht die volle Restlaufzeit.
+- Neue, von der App angenommene Kennung wird sofort „bekannt“ (Lücke bis zum nächsten Laden der Kontoliste).
+- IPv6: Zähler in derselben /64-Einheit wie die Sperre. Probe markiert „beantwortet“ vor dem Senden.
 
 ## 0.4.2 — 2026-12-20
 - Wachhund gehärtet nach Kritiker-Review: `Waechter.bekannte_setzen()` (nur echte Kontokennungen gelten als angemeldet — erfundener Bearer umgeht nichts mehr), Zähler nur für NICHT angemeldete Anfragen (403/401 an Mitarbeitende sperren keine Adresse), freie Pfade zählen nicht als Scan, Modus „beobachten“ wendet auch geladene Sperren nicht an, Steuerzeichen aus Pfaden, IPv6 je /64, ungültige Adress-Kopfzeile → Socket, „hart“ verkürzt keine Sperre, frische Sperren überleben den DB-Abgleich, Konto-Zähler nur für bekannte Konten und nicht auf freien/ausgenommenen Pfaden, keine doppelte Antwort, Statistik threadsicher.
