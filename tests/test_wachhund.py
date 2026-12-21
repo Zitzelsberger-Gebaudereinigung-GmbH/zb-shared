@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Tests Wachhund (v0.4.2)."""
+"""Tests Wachhund (v0.4.2 + v0.4.3)."""
 import asyncio
 import base64
 import json
@@ -124,8 +124,12 @@ async def _app(scope, receive, send):
     await send({"type": "http.response.body", "body": b"{}"})
 
 
-def _rufe(mw, pfad, ip="7.7.7.7", auth=None):
-    hd = [(b"cf-connecting-ip", ip.encode())]
+CF_RAND = "172.70.1.1"                                          # liegt in 172.64.0.0/13 (Cloudflare)
+
+
+def _rufe(mw, pfad, ip="7.7.7.7", auth=None, status=None):
+    """Wie auf Render hinter Cloudflare: Render-Lastverteiler (10.x) → Kette „Client, Cloudflare-Rand“."""
+    hd = [(b"cf-connecting-ip", ip.encode()), (b"x-forwarded-for", f"{ip}, {CF_RAND}".encode())]
     if auth:
         hd.append((b"authorization", auth.encode()))
     out = []
@@ -136,7 +140,7 @@ def _rufe(mw, pfad, ip="7.7.7.7", auth=None):
     async def receive():
         return {"type": "http.request"}
 
-    asyncio.run(mw({"type": "http", "path": pfad, "method": "GET", "headers": hd, "client": ("9.9.9.9", 1)},
+    asyncio.run(mw({"type": "http", "path": pfad, "method": "GET", "headers": hd, "client": ("10.0.0.5", 1)},
                    receive, send))
     start = out[0]
     return start["status"], dict(start.get("headers") or [])
@@ -220,8 +224,8 @@ def test_nullzeichen_und_steuerzeichen_aus_dem_pfad():
 def test_ipv6_zaehlt_je_64er_netz_und_kaputte_kopfzeile():
     assert wh.ip_hash("2001:db8:1:2::1", b"s") == wh.ip_hash("2001:db8:1:2:ffff::9", b"s")
     assert wh.ip_hash("2001:db8:1:2::1", b"s") != wh.ip_hash("2001:db8:1:3::1", b"s")
-    sc = {"headers": [(b"cf-connecting-ip", b"nicht-ip")], "client": ("9.9.9.9", 1)}
-    assert wh.absender_ip(sc) == "9.9.9.9"
+    sc = {"headers": [(b"cf-connecting-ip", b"nicht-ip")], "client": ("104.16.0.9", 1)}
+    assert wh.absender_ip(sc) == "104.16.0.9"                    # Cloudflare-Rand, aber Kopf kaputt
 
 
 def test_hart_verkuerzt_keine_lange_sperre():
@@ -246,3 +250,167 @@ def test_konto_alarm_nur_fuer_bekannte_und_nicht_auf_freien_pfaden():
     for _ in range(wh.KONTO_GESAMT[0] + 1):
         _rufe(mw, "/ok", auth=_jwt("echt-1"))                    # freier Pfad → kein Zählen
     assert not [e for e in g if e["art"] == "konto_menge"]
+
+
+# ── v0.4.3: Plenum-Review 21.12.2026 ────────────────────────────────────────
+# Nr. 1 — CF-Connecting-IP nur von Cloudflare
+def _sc(client, xff=None, cf=None):
+    hd = []
+    if xff is not None:
+        hd.append((b"x-forwarded-for", xff.encode()))
+    if cf is not None:
+        hd.append((b"cf-connecting-ip", cf.encode()))
+    return {"headers": hd, "client": (client, 1)}
+
+
+def test_cf_kopf_gilt_nur_vom_cloudflare_rand():
+    # über Cloudflare (Render hängt die Cloudflare-Randadresse an)
+    assert wh.absender_ip(_sc("10.0.0.5", "81.2.3.4, 172.70.1.1", cf="81.2.3.4")) == "81.2.3.4"
+    assert wh.absender_ip(_sc("10.0.0.5", "2a06:98c1::5", cf="2001:db8::7")) == "2001:db8::7"   # IPv6-Rand
+    # direkt auf *.onrender.com: Angreifer fälscht CF-Kopf UND linke Kettenglieder → seine echte Adresse
+    ang = _sc("10.0.0.5", "81.2.3.4, 172.70.1.1, 66.66.66.66", cf="81.2.3.4")
+    assert wh.absender_ip(ang) == "66.66.66.66"
+    assert wh._absender(ang)[1] is True                         # wird als verworfen gezählt
+    # ohne Kette: Socket-Adresse entscheidet
+    assert wh.absender_ip(_sc("66.66.66.66", cf="81.2.3.4")) == "66.66.66.66"
+    assert wh.absender_ip(_sc("162.158.4.4", cf="81.2.3.4")) == "81.2.3.4"
+    # interne Sprünge rechts werden übersprungen, Ports/Klammern verstanden
+    assert wh.absender_ip(_sc("10.0.0.5", "81.2.3.4:5555, [2400:cb00::1]:443, 10.1.2.3", cf="81.2.3.4")) == "81.2.3.4"
+    # uvicorn --forwarded-allow-ips '*' setzt client auf den LINKESTEN Eintrag — darf nicht zählen
+    assert wh.absender_ip(_sc("1.1.1.1", "1.1.1.1, 66.66.66.66")) == "66.66.66.66"
+    # unlesbares Kettenglied = Vertrauensgrenze → Socket
+    assert wh.absender_ip(_sc("10.0.0.5", "81.2.3.4, unbekannt")) == "10.0.0.5"
+
+
+def test_cloudflare_netze_v4_und_v6():
+    assert wh.ist_cloudflare("104.16.0.1") and wh.ist_cloudflare("2606:4700::1")
+    assert not wh.ist_cloudflare("8.8.8.8") and not wh.ist_cloudflare("2001:db8::1")
+    assert not wh.ist_cloudflare("kaputt")
+    assert {n.version for n in wh.CLOUDFLARE_NETZE} == {4, 6}
+
+
+def test_asgi_gefaelschter_cf_kopf_sperrt_keinen_kunden():
+    mw = wh.Wachhund(_app, app_name="t", salz="s", modus="scharf")
+    out = []
+
+    async def send(m):
+        out.append(m)
+
+    async def receive():
+        return {"type": "http.request"}
+
+    direkt = {"type": "http", "path": "/.env", "method": "GET", "client": ("10.0.0.5", 1),
+              "headers": [(b"cf-connecting-ip", b"81.2.3.4"), (b"x-forwarded-for", b"81.2.3.4, 66.66.66.66")]}
+    asyncio.run(mw(direkt, receive, send))
+    assert _rufe(mw, "/api/x", ip="81.2.3.4")[0] == 404          # der Kunde über Cloudflare: nicht gesperrt
+    assert _rufe(mw, "/api/x", ip="66.66.66.66")[0] == 429       # die echte Angreifer-Adresse schon
+    assert mw.w.stat["cf_kopf_verworfen"] == 1
+
+
+# Nr. 2 — angemeldet nur, wen die App annimmt
+def test_asgi_erfundener_bearer_ohne_kontoliste_zaehlt_ueber_401():
+    mw = wh.Wachhund(_app, app_name="t", salz="s", modus="scharf")
+    falsch = "Bearer xxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    for _ in range(wh.AUTH_FEHLER[0]):
+        _rufe(mw, "/geheim", auth=falsch)                         # App antwortet 401
+    assert _rufe(mw, "/api/x")[0] == 429
+
+
+def test_asgi_403_mit_kontoliste_bleibt_angemeldet_ohne_wird_anonym():
+    async def app403(scope, receive, send):
+        await send({"type": "http.response.start", "status": 403, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+    mit = wh.Wachhund(app403, app_name="t", salz="s", modus="scharf")
+    mit.w.bekannte_setzen(["echt-1"])
+    for _ in range(wh.AUTH_FEHLER[0] + 5):
+        _rufe(mit, "/api/chef", auth=_jwt("echt-1"))             # Mitarbeiterin ohne Rolle
+    assert not mit.w.sperren
+    ohne = wh.Wachhund(app403, app_name="t", salz="s", modus="scharf")
+    for _ in range(wh.AUTH_FEHLER[0]):
+        _rufe(ohne, "/api/chef", auth="Bearer xxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+    assert ohne.w.sperren
+
+
+def test_asgi_angemeldet_mit_200_zaehlt_weiter_nicht():
+    mw = wh.Wachhund(_app, app_name="t", salz="s", modus="scharf")
+    for _ in range(wh.SCAN_404[0] + 5):
+        _rufe(mw, "/fehlt", auth=_jwt("u1"))                      # 404 an angemeldete: kein Scan
+    assert not mw.w.sperren
+
+
+# Nr. 3 — Hart-Sperre greift auch mit Kontoliste
+def test_asgi_hart_auch_mit_kontoliste():
+    mw = wh.Wachhund(_app, app_name="t", salz="s", modus="scharf")
+    mw.w.bekannte_setzen(["echt-1"])
+    _rufe(mw, "/.env")
+    assert _rufe(mw, "/ok", auth=_jwt("echt-1"))[0] == 200        # noch nicht hart: Mitarbeitende durch
+    for _ in range(wh.HART_401[0]):
+        _rufe(mw, "/geheim", auth=_jwt("echt-1"))                 # bekannte sub, aber Signatur falsch → 401
+    assert _rufe(mw, "/ok", auth=_jwt("echt-1"))[0] == 429
+
+
+# Nr. 5 — Überlauf: Bestand bleibt, neue Schlüssel werden ignoriert, einmal gemeldet
+def test_ueberlauf_leert_nicht_alles_und_meldet_einmal(monkeypatch):
+    monkeypatch.setattr(wh, "_MAX_EINTRAEGE", 50)
+    w, g, uhr = _w()
+    for _ in range(wh.SCAN_404[0] - 1):
+        w.beobachte("3.3.3.3", "/x", 404, angemeldet=False)        # laufender Zähler kurz vor der Grenze
+    for i in range(200):
+        w.beobachte(f"20.0.{i // 250}.{i % 250}", "/x", 404, angemeldet=False)
+    w.beobachte("3.3.3.3", "/x", 404, angemeldet=False)
+    assert w.gesperrt("3.3.3.3", False)                         # Zähler wurde NICHT zurückgesetzt
+    ueb = [e for e in g if e["art"] == "ueberlauf"]
+    assert len(ueb) == 1 and w.stat["ueberlauf_ignoriert"] > 0
+    assert len(w._f.d) <= 50
+    w.beobachte("20.9.9.9", "/x", 404, angemeldet=False)
+    assert len([e for e in g if e["art"] == "ueberlauf"]) == 1   # nur einmal
+
+
+def test_ueberlauf_fegt_abgelaufene_schluessel(monkeypatch):
+    monkeypatch.setattr(wh, "_MAX_EINTRAEGE", 20)
+    w, g, uhr = _w()
+    for i in range(20):
+        w.beobachte(f"20.0.0.{i}", "/x", 404, angemeldet=False)
+    uhr.t += wh._LAENGSTES_FENSTER + 1
+    w.beobachte("3.3.3.3", "/x", 404, angemeldet=False)
+    assert ("404", "3.3.3.3") in w._f.d                         # nach dem Fegen wieder Platz
+    assert not [e for e in g if e["art"] == "ueberlauf"]
+
+
+def test_ueberlauf_globaler_zaehler_bekommt_immer_platz(monkeypatch):
+    monkeypatch.setattr(wh, "_MAX_EINTRAEGE", 5)
+    w, g, _ = _w()
+    for i in range(10):
+        w.beobachte(f"20.0.0.{i}", "/x", 404, angemeldet=False)
+    w.beobachte("20.0.1.1", "/api/auth/verify", 401, angemeldet=False)
+    assert ("login_alle",) in w._f.d
+
+
+# Nr. 6 — Exportmuster
+def test_exportmuster_eng():
+    for p in ("/api/personal/export", "/api/export", "/api/x/exports/12", "/api/liste.csv", "/a/b.XLSX",
+              "/api/paket.zip"):
+        assert wh.EXPORT_MUSTER.search(p), p
+    for p in ("/api/punkte/7/entfallen", "/api/bericht/pdf", "/api/x.pdf", "/api/alle", "/api/download/1",
+              "/api/bulk", "/api/exporter", "/api/reexport"):
+        assert not wh.EXPORT_MUSTER.search(p), p
+
+
+# Nr. 9 — doppelte Schrägstriche
+def test_doppelte_schraegstriche_treffen_den_honigtopf():
+    for p in ("//.env", "///.git/config", "/wp-admin//x", "//phpmyadmin/"):
+        assert wh.ist_honigtopf(p), p
+    w, _, _ = _w()
+    w.beobachte("1.2.3.4", "//.env", 404, angemeldet=False)
+    assert w.gesperrt("1.2.3.4", False)["stufe"] == 3
+    mw = wh.Wachhund(_app, app_name="t", salz="s", modus="scharf")
+    assert _rufe(mw, "//.env")[0] == 404
+    assert _rufe(mw, "/api/x")[0] == 429
+
+
+def test_fehler_werden_gezaehlt():
+    def kaputt(scope):
+        raise RuntimeError("x")
+    mw = wh.Wachhund(_app, app_name="t", salz="s", angemeldet=kaputt)
+    assert _rufe(mw, "/ok")[0] == 200
+    assert mw.w.stat["fehler"] == 1
