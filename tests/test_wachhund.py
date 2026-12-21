@@ -331,11 +331,14 @@ def test_asgi_403_mit_kontoliste_bleibt_angemeldet_ohne_wird_anonym():
     assert ohne.w.sperren
 
 
-def test_asgi_angemeldet_mit_200_zaehlt_weiter_nicht():
+def test_asgi_nur_bestaetigte_anmeldung_zaehlt_nicht():
     mw = wh.Wachhund(_app, app_name="t", salz="s", modus="scharf")
     for _ in range(wh.SCAN_404[0] + 5):
-        _rufe(mw, "/fehlt", auth=_jwt("u1"))                      # 404 an angemeldete: kein Scan
+        _rufe(mw, "/ok", auth=_jwt("u1"))                         # 200: von der App angenommen
     assert not mw.w.sperren
+    for _ in range(wh.SCAN_404[0]):
+        _rufe(mw, "/fehlt", auth=_jwt("u1"))                      # 404 bestätigt nichts → Scan zählt
+    assert mw.w.sperren                                         # (Codex-Befund 4: Kopfzeile ≠ Identität)
 
 
 # Nr. 3 — Hart-Sperre greift auch mit Kontoliste
@@ -414,3 +417,86 @@ def test_fehler_werden_gezaehlt():
     mw = wh.Wachhund(_app, app_name="t", salz="s", angemeldet=kaputt)
     assert _rufe(mw, "/ok")[0] == 200
     assert mw.w.stat["fehler"] == 1
+
+
+# ── v0.4.3: Codex-Gegenprüfung 3 (21.12.2026) ──────────────────────────────
+def test_pfade_werden_strikt_bereinigt():
+    k = wh._kurz_pfad
+    assert k("/.env") == "/.env" and k("/wp-login.php") == "/wp-login.php"
+    assert k("/api/personal/1234/akte?x=1#t=abc") == "/api/personal/…/akte"
+    assert k("/link/max.muster@firma.de") == "/link/…"
+    assert k("/r/AbCdEfGh") == "/r/…"                            # Groß/klein gemischt = Code
+    assert k("/api/x/550e8400-e29b-41d4-a716-446655440000") == "/api/x/…"
+    assert k("/api/x/Hans%20Meier") == "/api/x/…"
+    assert k("//a//b") == "/a/b"
+    assert k("/" + "/".join(["a"] * 20)).count("/") <= 10
+    assert k("/sehr-langer-abschnitt-ueber-vierundzwanzig") == "/…"
+
+
+def test_ereignisse_tragen_nur_bereinigte_pfade():
+    w, g, _ = _w()
+    w.beobachte("1.2.3.4", "/.git/Hans.Meier@x.de/42", 404, angemeldet=False)
+    assert g and all("Hans" not in json.dumps(e) and "42" not in (e.get("pfad") or "") for e in g)
+
+
+def test_hart_wirkt_hoechstens_zwei_stunden():
+    w, _, uhr = _w()
+    w._sperren("4.4.4.4", "Honigtopf", stufe=3)                 # 24 h
+    w._sperren("4.4.4.4", "Serie", hart=True)
+    assert w.gesperrt("4.4.4.4", angemeldet=True)               # hart: auch Angemeldete
+    uhr.t += wh.HART_DAUER + 1
+    assert w.gesperrt("4.4.4.4", angemeldet=True) is None       # nach 2 h nur noch für Anonyme
+    assert w.gesperrt("4.4.4.4", angemeldet=False)
+
+
+def test_hart_aus_der_datenbank_ohne_hart_bis():
+    w, _, uhr = _w()
+    h = wh.ip_hash("6.6.6.6", w.salz)
+    w.sperren_setzen([{"ip_hash": h, "bis": uhr.t + 86400, "hart": True, "erstellt": uhr.t - 3 * 3600}])
+    assert w.gesperrt("6.6.6.6", angemeldet=True) is None       # erstellt vor 3 h → hart vorbei
+    w.sperren_setzen([{"ip_hash": h, "bis": uhr.t + 86400, "hart": True}])
+    assert w.gesperrt("6.6.6.6", angemeldet=True)               # ohne Angabe: konservativ 2 h ab jetzt
+
+
+def test_waehrend_sperre_zaehlt_jeder_unbestaetigte_fehler_zur_hart_serie():
+    mw = wh.Wachhund(_app, app_name="t", salz="s", modus="scharf")
+    _rufe(mw, "/.env")
+    for _ in range(wh.HART_401[0]):
+        _rufe(mw, "/fehlt", auth="Bearer xxxxxxxxxxxxxxxxxxxxxxxxxxxx")   # 404-Scan mit erfundener Kopfzeile
+    assert _rufe(mw, "/ok", auth=_jwt("u1"))[0] == 429
+
+
+def test_neues_konto_wird_nach_erfolg_bekannt():
+    mw = wh.Wachhund(_app, app_name="t", salz="s", modus="scharf")
+    mw.w.bekannte_setzen(["alt"])
+    _rufe(mw, "/ok", auth=_jwt("neu"))                           # App nimmt das Token an (200)
+    assert "neu" in mw.w.bekannte
+    mw2 = wh.Wachhund(_app, app_name="t", salz="s", modus="scharf", frei=("/ok",))
+    mw2.w.bekannte_setzen(["alt"])
+    _rufe(mw2, "/ok", auth=_jwt("neu"))                          # freier Weg prüft nichts → nicht lernen
+    assert "neu" not in mw2.w.bekannte
+
+
+def test_ipv6_zaehler_je_64er_netz():
+    w, _, _ = _w()
+    for i in range(wh.SCAN_404[0]):
+        w.beobachte(f"2001:db8:1:2::{i + 1:x}", "/x", 404, angemeldet=False)   # jede Anfrage neue Adresse
+    assert w.gesperrt("2001:db8:1:2::ffff", False)
+
+
+def test_probe_sendefehler_ruft_die_app_nicht_nochmal():
+    gerufen = []
+
+    async def app(scope, receive, send):
+        gerufen.append(1)
+
+    mw = wh.Wachhund(app, app_name="t", salz="s")
+
+    async def send(m):
+        raise RuntimeError("Client weg")
+
+    async def receive():
+        return {"type": "http.request"}
+    asyncio.run(mw({"type": "http", "path": wh.PROBE_PFAD, "method": "GET", "headers": [],
+                    "client": ("10.0.0.5", 1)}, receive, send))
+    assert not gerufen
