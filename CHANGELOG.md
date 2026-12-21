@@ -1,5 +1,21 @@
 # Changelog zb-shared
 
+## 0.4.3 — 2026-12-21
+Wachhund gehärtet nach Plenum-Code-Review (4 Fremd-KIs, gegengeprüft, `plenum-runs/2026-12-21-review-wachhund`):
+- **Absender-Adresse:** `CF-Connecting-IP`/`True-Client-IP` gilt nur noch, wenn die Randadresse (rechtester
+  nicht-interner Eintrag in `X-Forwarded-For`, sonst Socket) in `CLOUDFLARE_NETZE` (IPv4+IPv6, fest im Code) liegt;
+  sonst zählt die Randadresse selbst. Verworfene Köpfe → `stat["cf_kopf_verworfen"]`. Unabhängig von
+  `uvicorn --forwarded-allow-ips '*'` (das den linkesten, fälschbaren Eintrag nimmt).
+- **Angemeldet erst nach der Antwort:** 401 → zählt als nicht angemeldet (auch ohne Kontoliste, schließt
+  „Bearer xxxx…“); 403 ebenso, außer das Konto steht in der Kontoliste (fehlende Rolle).
+- **Hart-Sperre** greift auch mit Kontoliste (`hart_greift = bool(sperre and sperre.get("hart"))`, Zähler ohne
+  `bekannte is None`).
+- **Exportmuster** nur noch `(^|/)exports?(/|$)|\.(csv|xlsx|zip)$` (keine PDF-/„alle“-/„bulk“-Treffer mehr).
+- **Zählerüberlauf:** nie mehr alles leeren; zuerst Abgelaufenes wegfegen, dann neue Schlüssel ignorieren
+  (`stat["ueberlauf_ignoriert"]`) und EINMAL ein Ereignis `art="ueberlauf"` melden. Globale Zähler behalten Platz.
+- **Honigtopf:** doppelte Schrägstriche (`//.env`) werden vor der Prüfung zusammengefasst.
+- Interne Fehler zählen in `stat["fehler"]` (Fail-open bleibt).
+
 ## 0.4.2 — 2026-12-20
 - Wachhund gehärtet nach Kritiker-Review: `Waechter.bekannte_setzen()` (nur echte Kontokennungen gelten als angemeldet — erfundener Bearer umgeht nichts mehr), Zähler nur für NICHT angemeldete Anfragen (403/401 an Mitarbeitende sperren keine Adresse), freie Pfade zählen nicht als Scan, Modus „beobachten“ wendet auch geladene Sperren nicht an, Steuerzeichen aus Pfaden, IPv6 je /64, ungültige Adress-Kopfzeile → Socket, „hart“ verkürzt keine Sperre, frische Sperren überleben den DB-Abgleich, Konto-Zähler nur für bekannte Konten und nicht auf freien/ausgenommenen Pfaden, keine doppelte Antwort, Statistik threadsicher.
 
